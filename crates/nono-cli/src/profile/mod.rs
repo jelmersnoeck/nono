@@ -725,7 +725,7 @@ fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<
 
     // Validate OAuth2 auth if present
     if let Some(ref auth) = cred.auth {
-        validate_oauth2_auth(name, auth)?;
+        validate_oauth2_auth(name, &cred.upstream, auth)?;
     }
 
     // Validate aws_auth if present
@@ -945,10 +945,14 @@ fn validate_proxy_override(name: &str, cred: &CustomCredentialDef) -> Result<()>
 /// - `client_secret` must not be empty and must be a credential reference
 ///   (env://, file://, op://, bw://, apple-password://) or plain value
 /// - `extra_params` must not repeat a parameter nono sets
-fn validate_oauth2_auth(name: &str, auth: &OAuth2Config) -> Result<()> {
+/// - `resource`, when set, must resolve to a valid RFC 8707 resource indicator
+fn validate_oauth2_auth(name: &str, upstream: &str, auth: &OAuth2Config) -> Result<()> {
     // Validate token_url — same rules as upstream URL (HTTPS or loopback HTTP)
     validate_upstream_url(&auth.token_url, &format!("{}/auth.token_url", name))?;
     nono_proxy::config::validate_oauth2_extra_params(&auth.extra_params)
+        .map_err(|e| NonoError::ProfileParse(format!("custom credential '{}': {}", name, e)))?;
+
+    nono_proxy::config::resolve_oauth2_resource(auth, upstream)
         .map_err(|e| NonoError::ProfileParse(format!("custom credential '{}': {}", name, e)))?;
 
     // When using client_assertion, client_id/client_secret are not required,
@@ -7434,6 +7438,7 @@ mod tests {
                 scope: "read write".to_string(),
                 client_assertion: None,
                 extra_params: Default::default(),
+                resource: None,
             }),
             inject_mode: InjectMode::Header,
             inject_header: "Authorization".to_string(),
@@ -7459,6 +7464,100 @@ mod tests {
     fn test_validate_oauth2_auth_valid() {
         let cred = oauth2_cred_builder();
         assert!(validate_custom_credential("test", &cred).is_ok());
+    }
+
+    fn oauth2_cred_with_resource(upstream: &str, resource: &str) -> CustomCredentialDef {
+        let mut cred = oauth2_cred_builder();
+        cred.upstream = upstream.to_string();
+        if let Some(auth) = cred.auth.as_mut() {
+            auth.resource = Some(resource.to_string());
+        }
+        cred
+    }
+
+    #[test]
+    fn test_validate_oauth2_resource_valid() {
+        for resource in [
+            "upstream",
+            "https://api.greendale.example",
+            "urn:greendale:human-being-api",
+        ] {
+            let cred = oauth2_cred_with_resource("https://api.greendale.example", resource);
+            assert!(
+                validate_custom_credential("human_being_api", &cred).is_ok(),
+                "{resource}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_oauth2_resource_invalid() {
+        let cases = [
+            ("https://api.greendale.example", "", "must not be empty"),
+            (
+                "https://api.greendale.example",
+                "urn:greendale:x\r\nX: y",
+                "control",
+            ),
+            ("https://api.greendale.example", "/v1", "absolute URI"),
+            (
+                "https://api.greendale.example",
+                "https://api.greendale.example/#study-group",
+                "fragment",
+            ),
+            (
+                "https://api.greendale.example/?campus=1",
+                "upstream",
+                "query",
+            ),
+            (
+                "https://api.greendale.example",
+                "https://troy:barnes@api.greendale.example",
+                "userinfo",
+            ),
+            (
+                "https://api.greendale.example",
+                "https://troy@api.greendale.example",
+                "userinfo",
+            ),
+        ];
+        for (upstream, resource, want) in cases {
+            let cred = oauth2_cred_with_resource(upstream, resource);
+            let err = validate_custom_credential("human_being_api", &cred)
+                .expect_err(resource)
+                .to_string();
+            assert!(err.contains("human_being_api"), "{err}");
+            assert!(err.contains(want), "{resource:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_validate_oauth2_resource_upstream_sentinel_rejects_userinfo() {
+        let cred = oauth2_cred_with_resource(
+            "https://troy:barnes-secret@api.greendale.example",
+            "upstream",
+        );
+        let err = validate_custom_credential("human_being_api", &cred)
+            .expect_err("upstream with userinfo should be rejected")
+            .to_string();
+        assert!(err.contains("userinfo"), "{err}");
+        assert!(
+            !err.contains("barnes-secret") && !err.contains("troy"),
+            "profile load error must not leak the upstream's credentials: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_oauth2_resource_conflicts_with_extra_params() {
+        let mut cred = oauth2_cred_with_resource("https://api.greendale.example", "upstream");
+        if let Some(auth) = cred.auth.as_mut() {
+            auth.extra_params
+                .insert("resource".to_string(), "urn:greendale:other".to_string());
+        }
+        let err = validate_custom_credential("human_being_api", &cred)
+            .expect_err("conflict")
+            .to_string();
+        assert!(err.contains("mutually exclusive"), "{err}");
     }
 
     #[test]
@@ -7490,6 +7589,7 @@ mod tests {
             scope: String::new(),
             client_assertion: None,
             extra_params: Default::default(),
+            resource: None,
         });
         let result = validate_custom_credential("test", &cred);
         let err = result.expect_err("HTTP to remote token_url should be rejected");
@@ -7506,6 +7606,7 @@ mod tests {
             scope: String::new(),
             client_assertion: None,
             extra_params: Default::default(),
+            resource: None,
         });
         assert!(validate_custom_credential("test", &cred).is_ok());
     }
@@ -7520,6 +7621,7 @@ mod tests {
             scope: String::new(),
             client_assertion: None,
             extra_params: Default::default(),
+            resource: None,
         });
         let result = validate_custom_credential("test", &cred);
         let err = result.expect_err("empty client_id should be rejected");
@@ -7537,6 +7639,7 @@ mod tests {
             scope: String::new(),
             client_assertion: None,
             extra_params: Default::default(),
+            resource: None,
         });
         let result = validate_custom_credential("test", &cred);
         let err = result.expect_err("empty client_secret should be rejected");
@@ -7558,6 +7661,7 @@ mod tests {
                 svid_hint: None,
             }),
             extra_params: Default::default(),
+            resource: None,
         });
         assert!(validate_custom_credential("test", &cred).is_ok());
     }
@@ -7576,6 +7680,7 @@ mod tests {
                 svid_hint: None,
             }),
             extra_params: Default::default(),
+            resource: None,
         });
         let result = validate_custom_credential("test", &cred);
         let err = result.expect_err("client_id with client_assertion should be rejected");
@@ -7596,6 +7701,7 @@ mod tests {
                 svid_hint: None,
             }),
             extra_params: Default::default(),
+            resource: None,
         });
         let result = validate_custom_credential("test", &cred);
         let err = result.expect_err("client_secret with client_assertion should be rejected");
@@ -7612,6 +7718,7 @@ mod tests {
             scope: String::new(),
             client_assertion: None,
             extra_params: [("client_secret".to_string(), "other".to_string())].into(),
+            resource: None,
         });
         let err = validate_custom_credential("test", &cred)
             .expect_err("reserved extra_params key should be rejected");
@@ -7632,6 +7739,7 @@ mod tests {
                 "https://tenant.example.com/api/v2/".to_string(),
             )]
             .into(),
+            resource: None,
         });
         assert!(validate_custom_credential("test", &cred).is_ok());
     }
@@ -7646,6 +7754,7 @@ mod tests {
             scope: String::new(),
             client_assertion: None,
             extra_params: Default::default(),
+            resource: None,
         });
         assert!(validate_custom_credential("test", &cred).is_ok());
     }
@@ -12825,6 +12934,7 @@ mod tests {
                 scope: String::new(),
                 client_assertion: None,
                 extra_params: Default::default(),
+                resource: None,
             }),
             ..aws_auth_cred_builder()
         };

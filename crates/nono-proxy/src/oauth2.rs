@@ -54,6 +54,9 @@ pub struct OAuth2ExchangeConfig {
     pub scope: String,
     /// Extra form parameters appended to the token request body.
     pub extra_params: Vec<(String, String)>,
+    /// RFC 8707 resource indicator, already validated and resolved by
+    /// [`crate::config::resolve_oauth2_resource`]. `None` omits the parameter.
+    pub resource: Option<String>,
 }
 
 /// Custom Debug that redacts secrets.
@@ -72,6 +75,7 @@ impl std::fmt::Debug for OAuth2ExchangeConfig {
                     .map(|(k, _)| k.as_str())
                     .collect::<Vec<_>>(),
             )
+            .field("resource", &self.resource)
             .finish()
     }
 }
@@ -307,6 +311,7 @@ async fn exchange_token(
         &config.client_id,
         &config.client_secret,
         &config.scope,
+        config.resource.as_deref(),
         &config.extra_params,
     );
 
@@ -370,43 +375,11 @@ async fn exchange_token(
     .map_err(|_| ProxyError::OAuth2Exchange(format!("token exchange with {} timed out", addr)))??;
 
     // ── Parse HTTP response ──────────────────────────────────────────────
-    let response_str = String::from_utf8(response_bytes).map_err(|_| {
-        ProxyError::OAuth2Exchange("token endpoint returned non-UTF-8 response".to_string())
-    })?;
-
-    // Split headers from body
-    let body_start = response_str
-        .find("\r\n\r\n")
-        .map(|i| i + 4)
-        .or_else(|| response_str.find("\n\n").map(|i| i + 2))
-        .ok_or_else(|| {
-            ProxyError::OAuth2Exchange(
-                "malformed HTTP response: no header/body separator".to_string(),
-            )
-        })?;
-
-    // Check status code
-    let status_line = response_str.lines().next().unwrap_or("");
-    let status_code = parse_status_code(status_line);
-    if !(200..300).contains(&status_code) {
-        let body_preview: String = response_str[body_start..].chars().take(200).collect();
-        return Err(ProxyError::OAuth2Exchange(format!(
-            "token endpoint returned HTTP {}: {}",
-            status_code, body_preview
-        )));
-    }
-
-    let raw_body = &response_str[body_start..];
-    let is_chunked = response_str[..body_start].lines().any(|line| {
-        line.to_ascii_lowercase()
-            .contains("transfer-encoding: chunked")
-    });
-    if is_chunked {
-        let json_body = Zeroizing::new(decode_chunked(raw_body));
-        parse_token_response(&json_body)
-    } else {
-        parse_token_response(raw_body)
-    }
+    token_response_from_http(
+        &response_bytes,
+        config.resource.as_deref(),
+        &config.extra_params,
+    )
 }
 
 /// Read a full HTTP response from a stream up to [`MAX_TOKEN_RESPONSE`] bytes.
@@ -445,11 +418,12 @@ fn parse_status_code(line: &str) -> u16 {
 
 /// Build the `application/x-www-form-urlencoded` body for the token request.
 ///
-/// The `scope` parameter is omitted when empty.
+/// The `scope` parameter is omitted when empty, and `resource` when `None`.
 fn build_token_request_body(
     client_id: &str,
     client_secret: &str,
     scope: &str,
+    resource: Option<&str>,
     extra_params: &[(String, String)],
 ) -> Zeroizing<String> {
     let mut body = Zeroizing::new(format!(
@@ -460,14 +434,17 @@ fn build_token_request_body(
     if !scope.is_empty() {
         body.push_str(&format!("&scope={}", urlencoding::encode(scope)));
     }
+    push_resource(&mut body, resource);
     append_form_params(&mut body, extra_params);
     body
 }
 
-/// Build the `jwt-bearer` token request body. `scope` is omitted when empty.
+/// Build the `jwt-bearer` token request body. `scope` is omitted when empty,
+/// and `resource` when `None`.
 fn build_jwt_bearer_request_body(
     assertion: &str,
     scope: &str,
+    resource: Option<&str>,
     extra_params: &[(String, String)],
 ) -> Zeroizing<String> {
     let mut body = Zeroizing::new(format!(
@@ -479,6 +456,7 @@ fn build_jwt_bearer_request_body(
     if !scope.is_empty() {
         body.push_str(&format!("&scope={}", urlencoding::encode(scope)));
     }
+    push_resource(&mut body, resource);
     append_form_params(&mut body, extra_params);
     body
 }
@@ -491,6 +469,156 @@ fn append_form_params(body: &mut Zeroizing<String>, params: &[(String, String)])
             urlencoding::encode(v)
         ));
     }
+}
+
+/// Append the RFC 8707 `resource` parameter, percent-encoded, when set.
+fn push_resource(body: &mut String, resource: Option<&str>) {
+    if let Some(resource) = resource {
+        body.push_str(&format!("&resource={}", urlencoding::encode(resource)));
+    }
+}
+
+/// Longest server-supplied text echoed into a token endpoint diagnostic.
+const MAX_ERROR_PREVIEW: usize = 200;
+
+/// Where an RFC 8707 resource indicator sent on a token request came from.
+///
+/// `auth.resource` is validated by [`crate::config::resolve_oauth2_resource`]
+/// (absolute URI, no userinfo, no control characters), so its value is safe
+/// to echo in a diagnostic. `auth.extra_params.resource` is an operator-
+/// supplied, unvalidated string, so it is named but never echoed.
+enum ResourceSource<'a> {
+    Auth(&'a str),
+    ExtraParams,
+}
+
+/// Determine which resource indicator, if any, a token request actually
+/// sent, and where it came from. Shared by both grant paths so the
+/// `invalid_target` hint cannot drift between them: `extra_params` is
+/// matched case-insensitively, the same way
+/// [`crate::config::resolve_oauth2_resource`] matches it.
+fn sent_resource<'a>(
+    resource: Option<&'a str>,
+    extra_params: &'a [(String, String)],
+) -> Option<ResourceSource<'a>> {
+    if let Some(resource) = resource {
+        return Some(ResourceSource::Auth(resource));
+    }
+    extra_params
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("resource"))
+        .then_some(ResourceSource::ExtraParams)
+}
+
+/// Describe a non-2xx token endpoint response.
+///
+/// For an RFC 6749 §5.2 error body only `error` and `error_description` are
+/// shown, never the rest of the body. For any other body (not JSON, or no
+/// `error` field), a preview of the raw body is shown instead. Either way the
+/// text goes through [`sanitize_error_field`] first, so control characters
+/// (including CR/LF) are stripped and the result is capped to
+/// [`MAX_ERROR_PREVIEW`] chars: server-supplied text can never forge log
+/// lines or grow unbounded. `invalid_target` (RFC 8707 §2) gets a hint
+/// describing whether a resource indicator was actually sent, via
+/// `resource_sent`.
+fn token_endpoint_error(
+    status: u16,
+    body: &str,
+    resource_sent: Option<ResourceSource<'_>>,
+) -> ProxyError {
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let Some(error) = parsed
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(|v| v.as_str())
+    else {
+        let preview = sanitize_error_field(body);
+        return ProxyError::OAuth2Exchange(format!(
+            "token endpoint returned HTTP {status}: {preview}"
+        ));
+    };
+    let mut message = format!(
+        "token endpoint returned HTTP {status}: {}",
+        sanitize_error_field(error)
+    );
+    if let Some(description) = parsed
+        .as_ref()
+        .and_then(|v| v.get("error_description"))
+        .and_then(|v| v.as_str())
+    {
+        message.push_str(&format!(" ({})", sanitize_error_field(description)));
+    }
+    if error == "invalid_target" {
+        match resource_sent {
+            Some(ResourceSource::Auth(resource)) => {
+                message.push_str(&format!(
+                    "; the token endpoint rejected the RFC 8707 resource indicator \
+                     sent (resource='{}'). Check auth.resource, or remove it if this \
+                     endpoint does not support it",
+                    sanitize_error_field(resource)
+                ));
+            }
+            Some(ResourceSource::ExtraParams) => {
+                message.push_str(
+                    "; the token endpoint rejected the RFC 8707 resource indicator sent \
+                     via auth.extra_params.resource. Check its value, or remove it if \
+                     this endpoint does not support it",
+                );
+            }
+            None => {
+                message.push_str(
+                    "; the token endpoint may require an RFC 8707 resource indicator, \
+                     but none was sent. Set auth.resource (e.g. \"upstream\") to send one",
+                );
+            }
+        }
+    }
+    ProxyError::OAuth2Exchange(message)
+}
+
+/// Turn a raw token endpoint HTTP response into a token and its validity,
+/// or the appropriate [`ProxyError`].
+///
+/// Shared by `exchange_token` (client_credentials) and
+/// `exchange_jwt_assertion` (SPIFFE jwt-bearer) so the non-2xx handling,
+/// including the `invalid_target` hint's view of which resource indicator
+/// was sent, cannot drift between the two grants again.
+fn token_response_from_http(
+    response: &[u8],
+    resource: Option<&str>,
+    extra_params: &[(String, String)],
+) -> Result<(Zeroizing<String>, Duration)> {
+    let (status, body) = parse_http_response(response)?;
+    if !(200..300).contains(&status) {
+        // Lossy on purpose: this is a diagnostic preview, already sanitized
+        // and capped by `token_endpoint_error`, and must never panic on
+        // malformed or non-UTF-8 server input. A body with broken chunked
+        // framing is described instead, so the status still gets reported.
+        let preview = match &body {
+            Ok(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Err(ProxyError::OAuth2Exchange(msg)) => msg.clone(),
+            Err(e) => e.to_string(),
+        };
+        return Err(token_endpoint_error(
+            status,
+            &preview,
+            sent_resource(resource, extra_params),
+        ));
+    }
+    let body_bytes = body?;
+    let body = Zeroizing::new(String::from_utf8(body_bytes.to_vec()).map_err(|_| {
+        ProxyError::OAuth2Exchange("token endpoint returned non-UTF-8 response body".to_string())
+    })?);
+    parse_token_response(&body)
+}
+
+/// Drop control characters and cap length so server text cannot forge log lines.
+fn sanitize_error_field(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_ERROR_PREVIEW)
+        .collect()
 }
 
 /// Parse a standard OAuth2 token response JSON.
@@ -533,6 +661,7 @@ pub struct SpiffeAssertionTokenCache {
     token_url: String,
     assertion_audience: Vec<String>,
     scope: String,
+    resource: Option<String>,
     extra_params: Vec<(String, String)>,
     tls_connector: TlsConnector,
     pub workload_spiffe_id: String,
@@ -553,6 +682,7 @@ impl SpiffeAssertionTokenCache {
         jwt_source: Arc<crate::spiffe::SpiffeJwtSource>,
         assertion_audience: Vec<String>,
         scope: String,
+        resource: Option<String>,
         extra_params: Vec<(String, String)>,
         tls_connector: TlsConnector,
     ) -> Result<Self> {
@@ -561,6 +691,7 @@ impl SpiffeAssertionTokenCache {
             &jwt_source,
             &assertion_audience,
             &scope,
+            resource.as_deref(),
             &extra_params,
             &tls_connector,
         )
@@ -575,6 +706,7 @@ impl SpiffeAssertionTokenCache {
             token_url,
             assertion_audience,
             scope,
+            resource,
             extra_params,
             tls_connector,
             workload_spiffe_id,
@@ -617,6 +749,7 @@ impl SpiffeAssertionTokenCache {
             &self.jwt_source,
             &self.assertion_audience,
             &self.scope,
+            self.resource.as_deref(),
             &self.extra_params,
             &self.tls_connector,
         )
@@ -653,11 +786,12 @@ async fn exchange_jwt_assertion(
     jwt_source: &crate::spiffe::SpiffeJwtSource,
     audience: &[String],
     scope: &str,
+    resource: Option<&str>,
     extra_params: &[(String, String)],
     tls_connector: &TlsConnector,
 ) -> Result<(Zeroizing<String>, Duration, String)> {
     let (assertion, spiffe_id) = jwt_source.fetch_token(audience).await?;
-    let body = build_jwt_bearer_request_body(assertion.as_str(), scope, extra_params);
+    let body = build_jwt_bearer_request_body(assertion.as_str(), scope, resource, extra_params);
 
     let parsed = url::Url::parse(token_url)
         .map_err(|e| ProxyError::OAuth2Exchange(format!("invalid token_url '{token_url}': {e}")))?;
@@ -741,71 +875,113 @@ async fn exchange_jwt_assertion(
     .await
     .map_err(|_| ProxyError::OAuth2Exchange(format!("token exchange with {addr} timed out")))??;
 
-    let response_str = String::from_utf8(response_bytes)
-        .map_err(|_| ProxyError::OAuth2Exchange("non-UTF-8 token response".to_string()))?;
-    let body_start = response_str
-        .find("\r\n\r\n")
-        .map(|i| i + 4)
-        .or_else(|| response_str.find("\n\n").map(|i| i + 2))
-        .ok_or_else(|| ProxyError::OAuth2Exchange("malformed HTTP response".to_string()))?;
-    let status = parse_status_code(response_str.lines().next().unwrap_or(""));
-    let raw_body = &response_str[body_start..];
-    let is_chunked = response_str[..body_start].lines().any(|l| {
-        l.to_ascii_lowercase()
-            .contains("transfer-encoding: chunked")
-    });
-    let body = if is_chunked {
-        decode_chunked(raw_body)
-    } else {
-        raw_body.to_string()
-    };
-    if !(200..300).contains(&status) {
-        let preview: String = body.chars().take(200).collect();
-        return Err(ProxyError::OAuth2Exchange(format!(
-            "token endpoint returned HTTP {status}: {preview}"
-        )));
-    }
-    let (token, expires) = parse_token_response(&body)?;
+    let (token, expires) = token_response_from_http(&response_bytes, resource, extra_params)?;
     Ok((token, expires, spiffe_id))
 }
 
-/// Decode an HTTP/1.1 chunked-encoded body into a plain string.
-fn decode_chunked(body: &str) -> String {
-    let mut out = String::new();
+/// Split an HTTP/1.1 response into its status code and body, decoding
+/// `Transfer-Encoding: chunked` if present.
+///
+/// Operates on raw bytes end to end (headers are parsed with a lossy UTF-8
+/// conversion only to read ASCII tokens; the body is never assumed to be
+/// valid UTF-8 or well-formed). Never panics.
+///
+/// The outer error means there is no status to report (no header/body
+/// separator). The body is its own `Result`, so broken chunked framing does
+/// not hide the status: callers still see a non-2xx status and can describe
+/// the framing error alongside it.
+fn parse_http_response(response: &[u8]) -> Result<(u16, Result<Zeroizing<Vec<u8>>>)> {
+    let header_end = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .or_else(|| {
+            response
+                .windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|i| i + 2)
+        })
+        .ok_or_else(|| {
+            ProxyError::OAuth2Exchange(
+                "malformed HTTP response: no header/body separator".to_string(),
+            )
+        })?;
+
+    let header_str = String::from_utf8_lossy(&response[..header_end]);
+    let status = parse_status_code(header_str.lines().next().unwrap_or(""));
+    let is_chunked = header_str.lines().any(|l| {
+        l.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
+
+    let raw_body = &response[header_end..];
+    let body = if is_chunked {
+        decode_chunked(raw_body)
+    } else {
+        Ok(raw_body.to_vec())
+    };
+    Ok((status, body.map(Zeroizing::new)))
+}
+
+/// Decode an HTTP/1.1 chunked-encoded body into raw bytes.
+///
+/// Works on bytes, not `&str`, and uses only checked arithmetic and
+/// bounds-checked slicing, so it cannot panic on any input: not on a missing
+/// chunk-size line terminator, an oversized or overflowing hex size, a size
+/// larger than the remaining data, or a chunk boundary that splits a
+/// multi-byte UTF-8 character (byte-level splits still reassemble into valid
+/// UTF-8, since no `&str` slicing happens until the full body is decoded).
+/// Malformed framing is reported as an error rather than decoded partially.
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>> {
+    let bad = |msg: &str| ProxyError::OAuth2Exchange(format!("malformed chunked body: {msg}"));
+
+    let mut out = Vec::new();
     let mut rest = body;
     loop {
-        // Each chunk: "<hex-size>\r\n<data>\r\n"
-        let end = rest
-            .find('\r')
-            .or_else(|| rest.find('\n'))
-            .unwrap_or(rest.len());
-        let size_str = rest[..end].trim();
+        // Each chunk: "<hex-size>[;ext]\r\n<data>\r\n", terminated by a
+        // zero-size chunk.
+        let line_end = rest
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n')
+            .ok_or_else(|| bad("missing chunk-size line terminator"))?;
+
+        let size_str =
+            std::str::from_utf8(&rest[..line_end]).map_err(|_| bad("non-UTF-8 chunk-size line"))?;
+        // Drop any chunk extension (";name=value") before the size.
+        let size_str = size_str.split(';').next().unwrap_or("").trim();
         if size_str.is_empty() {
-            break;
+            return Err(bad("empty chunk-size line"));
         }
-        let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+        let size =
+            usize::from_str_radix(size_str, 16).map_err(|_| bad("invalid hex chunk size"))?;
+
+        let crlf_len = if rest[line_end..].starts_with(b"\r\n") {
+            2
+        } else {
+            1
+        };
+        let data_start = line_end
+            .checked_add(crlf_len)
+            .ok_or_else(|| bad("chunk offset overflow"))?;
         if size == 0 {
             break;
         }
-        let after_crlf = end
-            + if rest[end..].starts_with("\r\n") {
-                2
-            } else {
-                1
-            };
-        if after_crlf + size > rest.len() {
-            out.push_str(&rest[after_crlf..]);
-            break;
+        let data_end = data_start
+            .checked_add(size)
+            .ok_or_else(|| bad("chunk size overflow"))?;
+        if data_end > rest.len() {
+            return Err(bad("chunk size exceeds remaining data"));
         }
-        out.push_str(&rest[after_crlf..after_crlf + size]);
-        rest = &rest[after_crlf + size..];
-        if rest.starts_with("\r\n") {
+
+        out.extend_from_slice(&rest[data_start..data_end]);
+        rest = &rest[data_end..];
+        if rest.starts_with(b"\r\n") {
             rest = &rest[2..];
-        } else if rest.starts_with('\n') {
+        } else if rest.starts_with(b"\n") {
             rest = &rest[1..];
         }
     }
-    out
+    Ok(out)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -840,6 +1016,87 @@ mod tests {
         let (token, expires) = exchange_mock_token_response(response).await.unwrap();
         assert!(token.as_str() == "fake-token");
         assert_eq!(expires, Duration::from_secs(3600));
+    }
+
+    // ── decode_chunked: must never panic on malformed input ─────────────
+
+    #[test]
+    fn test_decode_chunked_well_formed() {
+        let body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let out = decode_chunked(body).unwrap();
+        assert_eq!(out, b"hello world");
+    }
+
+    #[test]
+    fn test_decode_chunked_no_line_break_errors() {
+        // Size line with no CR/LF at all: used to read `rest[rest.len()+1..]`
+        // and panic.
+        let err = decode_chunked(b"5").unwrap_err();
+        assert!(err.to_string().contains("malformed chunked body"), "{err}");
+    }
+
+    #[test]
+    fn test_decode_chunked_huge_hex_size_errors() {
+        // usize::from_str_radix succeeds but `after_crlf + size` used to
+        // overflow.
+        let err = decode_chunked(b"ffffffffffffffff\r\ndata\r\n0\r\n\r\n").unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
+    }
+
+    #[test]
+    fn test_decode_chunked_size_larger_than_data_errors() {
+        let err = decode_chunked(b"ff\r\nshort\r\n0\r\n\r\n").unwrap_err();
+        assert!(err.to_string().contains("exceeds remaining data"), "{err}");
+    }
+
+    #[test]
+    fn test_decode_chunked_truncated_errors() {
+        let err = decode_chunked(b"a\r\nabc").unwrap_err();
+        assert!(err.to_string().contains("malformed chunked body"), "{err}");
+    }
+
+    #[test]
+    fn test_decode_chunked_non_hex_size_errors() {
+        let err = decode_chunked(b"not-hex\r\ndata\r\n0\r\n\r\n").unwrap_err();
+        assert!(err.to_string().contains("invalid hex chunk size"), "{err}");
+    }
+
+    #[test]
+    fn test_decode_chunked_utf8_char_split_across_chunks() {
+        // 'é' (U+00E9) is two UTF-8 bytes (0xC3 0xA9). Split the chunk
+        // boundary between them: byte-level decoding must still reassemble
+        // a valid UTF-8 string, where `&str`-level decoding would panic
+        // slicing at a non-char-boundary.
+        let word = "café"; // c a f [0xC3 0xA9]
+        let bytes = word.as_bytes();
+        let (first, second) = bytes.split_at(bytes.len() - 1); // split inside 'é'
+        let mut chunked = Vec::new();
+        chunked.extend(format!("{:x}\r\n", first.len()).into_bytes());
+        chunked.extend_from_slice(first);
+        chunked.extend(b"\r\n");
+        chunked.extend(format!("{:x}\r\n", second.len()).into_bytes());
+        chunked.extend_from_slice(second);
+        chunked.extend(b"\r\n0\r\n\r\n");
+
+        let out = decode_chunked(&chunked).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), word);
+    }
+
+    #[tokio::test]
+    async fn test_exchange_token_non_2xx_goes_through_chunked_decode() {
+        // A non-2xx response must also be decoded safely, including a
+        // malformed chunked body, rather than panicking, and the broken
+        // framing must not hide the HTTP status.
+        let response = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+             Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+             zzz\r\nbroken\r\n0\r\n\r\n"
+            .to_string();
+        let err = exchange_mock_token_response(response)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("returned HTTP 400"), "{err}");
+        assert!(err.contains("invalid hex chunk size"), "{err}");
     }
 
     #[tokio::test]
@@ -901,7 +1158,7 @@ mod tests {
 
     #[test]
     fn test_build_token_request_body() {
-        let body = build_token_request_body("my-client", "s3cret!", "read write", &[]);
+        let body = build_token_request_body("my-client", "s3cret!", "read write", None, &[]);
         assert!(body.contains("grant_type=client_credentials"));
         assert!(body.contains("client_id=my-client"));
         assert!(body.contains("client_secret=s3cret%21"));
@@ -909,8 +1166,322 @@ mod tests {
     }
 
     #[test]
+    fn test_build_token_request_body_without_resource_is_unchanged() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "",
+                "grant_type=client_credentials&client_id=cid&client_secret=csec",
+            ),
+            (
+                "read write",
+                "grant_type=client_credentials&client_id=cid&client_secret=csec&scope=read%20write",
+            ),
+        ];
+        for (scope, want) in cases {
+            let body = build_token_request_body("cid", "csec", scope, None, &[]);
+            assert_eq!(body.as_str(), *want);
+        }
+    }
+
+    #[test]
+    fn test_build_token_request_body_with_resource() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "https://api.greendale.example",
+                "&resource=https%3A%2F%2Fapi.greendale.example",
+            ),
+            (
+                "urn:greendale:human-being-api",
+                "&resource=urn%3Agreendale%3Ahuman-being-api",
+            ),
+        ];
+        for (resource, want_suffix) in cases {
+            let body = build_token_request_body("cid", "csec", "read", Some(resource), &[]);
+            assert_eq!(
+                body.as_str(),
+                format!(
+                    "grant_type=client_credentials&client_id=cid&client_secret=csec\
+                     &scope=read{want_suffix}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn test_resource_goes_between_scope_and_extra_params() {
+        let extra = vec![("organization".to_string(), "greendale".to_string())];
+        let resource = Some("urn:greendale:human-being-api");
+        let tail = "&scope=read&resource=urn%3Agreendale%3Ahuman-being-api&organization=greendale";
+
+        let body = build_token_request_body("cid", "csec", "read", resource, &extra);
+        assert_eq!(
+            body.as_str(),
+            format!("grant_type=client_credentials&client_id=cid&client_secret=csec{tail}")
+        );
+
+        let body = build_jwt_bearer_request_body("a.b.c", "read", resource, &extra);
+        assert!(
+            body.ends_with(&format!("&assertion=a.b.c{tail}")),
+            "{}",
+            *body
+        );
+    }
+
+    #[test]
+    fn test_build_jwt_bearer_request_body_with_resource() {
+        let extra = vec![("audience".to_string(), "greendale".to_string())];
+        let prefix = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer\
+                      &client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer\
+                      &assertion=a.b.c";
+        let cases: &[(Option<&str>, String)] = &[
+            (None, format!("{prefix}&audience=greendale")),
+            (
+                Some("urn:greendale:human-being-api"),
+                format!("{prefix}&resource=urn%3Agreendale%3Ahuman-being-api&audience=greendale"),
+            ),
+        ];
+        for (resource, want) in cases {
+            let body = build_jwt_bearer_request_body("a.b.c", "", *resource, &extra);
+            assert_eq!(body.as_str(), want);
+        }
+    }
+
+    // ── token_endpoint_error ─────────────────────────────────────────────
+
+    #[test]
+    fn test_token_endpoint_error_invalid_target_hint_with_resource() {
+        let body = r#"{"error":"invalid_target","error_description":"unknown resource","echo":"client_secret=csec"}"#;
+        let msg = token_endpoint_error(
+            400,
+            body,
+            Some(ResourceSource::Auth("https://api.greendale.example")),
+        )
+        .to_string();
+        assert!(
+            msg.contains("HTTP 400: invalid_target (unknown resource)"),
+            "{msg}"
+        );
+        assert!(msg.contains("auth.resource"), "{msg}");
+        assert!(
+            msg.contains("resource='https://api.greendale.example'"),
+            "the sent value should be shown so the operator does not have to guess: {msg}"
+        );
+        assert!(!msg.contains("csec"), "only error fields are shown: {msg}");
+    }
+
+    #[test]
+    fn test_token_endpoint_error_invalid_target_hint_with_extra_params_resource() {
+        let body = r#"{"error":"invalid_target","error_description":"unknown resource"}"#;
+        let msg = token_endpoint_error(400, body, Some(ResourceSource::ExtraParams)).to_string();
+        assert!(
+            msg.contains("HTTP 400: invalid_target (unknown resource)"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("auth.extra_params.resource"),
+            "the hint should name the source: {msg}"
+        );
+        assert!(
+            !msg.contains("none was sent"),
+            "a resource was sent via extra_params, so this must not say none was sent: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_token_endpoint_error_invalid_target_hint_without_resource() {
+        let body = r#"{"error":"invalid_target","error_description":"missing resource"}"#;
+        let msg = token_endpoint_error(400, body, None::<ResourceSource<'_>>).to_string();
+        assert!(
+            msg.contains("HTTP 400: invalid_target (missing resource)"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("auth.resource"),
+            "the hint should still point at the field that sets a resource: {msg}"
+        );
+        assert!(
+            !msg.contains("remove it"),
+            "nothing was sent, so there is nothing to remove: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_token_endpoint_error_oauth_error_without_hint() {
+        let msg = token_endpoint_error(
+            401,
+            r#"{"error":"invalid_client"}"#,
+            None::<ResourceSource<'_>>,
+        )
+        .to_string();
+        assert!(msg.ends_with("HTTP 401: invalid_client"), "{msg}");
+        assert!(!msg.contains("auth.resource"), "{msg}");
+    }
+
+    #[test]
+    fn test_token_endpoint_error_strips_control_characters() {
+        let body = r#"{"error":"invalid_target","error_description":"bad\nFAKE LOG LINE"}"#;
+        let msg = token_endpoint_error(400, body, None::<ResourceSource<'_>>).to_string();
+        assert!(!msg.contains('\n'), "{msg}");
+        assert!(msg.contains("badFAKE LOG LINE"), "{msg}");
+    }
+
+    #[test]
+    fn test_token_endpoint_error_non_json_falls_back_to_preview() {
+        let msg = token_endpoint_error(502, "Bad Gateway", None::<ResourceSource<'_>>).to_string();
+        assert!(msg.ends_with("HTTP 502: Bad Gateway"), "{msg}");
+    }
+
+    #[test]
+    fn test_token_endpoint_error_non_json_preview_is_sanitized() {
+        // Not JSON, so this takes the fallback preview path, not the `error`
+        // field path -- it must get the same sanitization and cap.
+        let body = format!("not json\r\nFAKE LOG LINE\x07{}", "x".repeat(500));
+        let msg = token_endpoint_error(502, &body, None::<ResourceSource<'_>>).to_string();
+        assert!(!msg.contains('\r'), "{msg}");
+        assert!(!msg.contains('\n'), "{msg}");
+        assert!(!msg.contains('\x07'), "{msg}");
+        assert!(msg.contains("not jsonFAKE LOG LINE"), "{msg}");
+        assert!(
+            !msg.contains(&"x".repeat(500)),
+            "preview must be capped, not echo the full 500-char tail: {msg}"
+        );
+        assert!(
+            msg.contains(&"x".repeat(100)),
+            "preview should still include most of the allowed text: {msg}"
+        );
+    }
+
+    // ── resource indicator against a loopback token endpoint ────────────
+
+    #[tokio::test]
+    async fn test_token_cache_sends_resource_on_initial_and_refresh() {
+        // expires_in 0 makes every get_or_refresh() do a fresh exchange.
+        let (addr, server) = spawn_token_server(2, r#"{"access_token":"tok","expires_in":0}"#);
+        let config = OAuth2ExchangeConfig {
+            token_url: format!("http://{addr}/oauth/2/token"),
+            client_id: Zeroizing::new("troy-barnes".to_string()),
+            client_secret: Zeroizing::new("test-secret".to_string()),
+            scope: String::new(),
+            extra_params: Vec::new(),
+            resource: Some("urn:greendale:human-being-api".to_string()),
+        };
+        let cache = TokenCache::new(config, make_test_tls_connector())
+            .await
+            .unwrap();
+        cache.get_or_refresh().await;
+        let bodies = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let want = "grant_type=client_credentials&client_id=troy-barnes&client_secret=test-secret\
+                    &resource=urn%3Agreendale%3Ahuman-being-api";
+        assert_eq!(bodies, vec![want.to_string(), want.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_exchange_token_reports_invalid_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            read_request_body(&mut reader).await;
+            let json = r#"{"error":"invalid_target","error_description":"no such resource"}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            reader.get_mut().shutdown().await.unwrap();
+        });
+        let config = OAuth2ExchangeConfig {
+            token_url: format!("http://{addr}/oauth/2/token"),
+            client_id: Zeroizing::new("troy-barnes".to_string()),
+            client_secret: Zeroizing::new("test-secret".to_string()),
+            scope: String::new(),
+            extra_params: Vec::new(),
+            resource: Some("urn:greendale:missing".to_string()),
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            exchange_token(&config, &make_test_tls_connector()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+        server.await.unwrap();
+        assert!(err.contains("invalid_target (no such resource)"), "{err}");
+        assert!(err.contains("auth.resource"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_exchange_token_with_extra_params_resource_reports_invalid_target() {
+        // client_credentials with the pre-RFC-8707 `extra_params.resource`
+        // workaround (no `auth.resource`): the invalid_target hint must know
+        // a resource was sent, and must not echo its unvalidated value.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            read_request_body(&mut reader).await;
+            let json = r#"{"error":"invalid_target","error_description":"no such resource"}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            reader.get_mut().shutdown().await.unwrap();
+        });
+        let config = OAuth2ExchangeConfig {
+            token_url: format!("http://{addr}/oauth/2/token"),
+            client_id: Zeroizing::new("troy-barnes".to_string()),
+            client_secret: Zeroizing::new("test-secret".to_string()),
+            scope: String::new(),
+            extra_params: vec![(
+                "resource".to_string(),
+                "https://user:hunter2@api.greendale.example".to_string(),
+            )],
+            resource: None,
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            exchange_token(&config, &make_test_tls_connector()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+        server.await.unwrap();
+        assert!(err.contains("invalid_target (no such resource)"), "{err}");
+        assert!(
+            err.contains("auth.extra_params.resource"),
+            "the hint should name the source that actually sent a resource: {err}"
+        );
+        assert!(
+            !err.contains("none was sent"),
+            "a resource was sent via extra_params, so this must not say none was sent: {err}"
+        );
+        assert!(
+            !err.contains("hunter2"),
+            "the unvalidated extra_params value must never be echoed: {err}"
+        );
+    }
+
+    #[test]
     fn test_build_token_request_body_no_scope() {
-        let body = build_token_request_body("cid", "csec", "", &[]);
+        let body = build_token_request_body("cid", "csec", "", None, &[]);
         assert!(body.contains("grant_type=client_credentials"));
         assert!(body.contains("client_id=cid"));
         assert!(body.contains("client_secret=csec"));
@@ -926,7 +1497,7 @@ mod tests {
             ),
             ("organization".to_string(), "org_123".to_string()),
         ];
-        let body = build_token_request_body("cid", "csec", "read", &extra);
+        let body = build_token_request_body("cid", "csec", "read", None, &extra);
         assert_eq!(
             body.as_str(),
             "grant_type=client_credentials&client_id=cid&client_secret=csec&scope=read\
@@ -937,7 +1508,7 @@ mod tests {
     #[test]
     fn test_build_jwt_bearer_request_body_sends_scope_and_extra_params() {
         let extra = vec![("tenant".to_string(), "t1".to_string())];
-        let body = build_jwt_bearer_request_body("a.b.c", "read write", &extra);
+        let body = build_jwt_bearer_request_body("a.b.c", "read write", None, &extra);
         assert_eq!(
             body.as_str(),
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer\
@@ -948,7 +1519,7 @@ mod tests {
 
     #[test]
     fn test_build_jwt_bearer_request_body_no_scope() {
-        let body = build_jwt_bearer_request_body("a.b.c", "", &[]);
+        let body = build_jwt_bearer_request_body("a.b.c", "", None, &[]);
         assert!(!body.contains("scope="), "empty scope should be omitted");
     }
 
@@ -960,6 +1531,7 @@ mod tests {
             client_secret: Zeroizing::new("csec".to_string()),
             scope: String::new(),
             extra_params: vec![("audience".to_string(), "aud-value".to_string())],
+            resource: None,
         };
         let debug = format!("{config:?}");
         assert!(debug.contains("audience"));
@@ -1026,6 +1598,57 @@ mod tests {
 
     // ── Helpers ──────────────────────────────────────────────────────────
 
+    /// Read one HTTP request's headers and body; return the body.
+    async fn read_request_body(reader: &mut BufReader<tokio::net::TcpStream>) -> String {
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body).await.unwrap();
+        String::from_utf8(body).unwrap()
+    }
+
+    /// Loopback token endpoint that answers `count` requests with `json` and
+    /// returns the request bodies it received.
+    fn spawn_token_server(
+        count: usize,
+        json: &'static str,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let mut bodies = Vec::with_capacity(count);
+            for _ in 0..count {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                bodies.push(read_request_body(&mut reader).await);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+                reader.get_mut().shutdown().await.unwrap();
+            }
+            bodies
+        });
+        (addr, server)
+    }
+
     /// Exercise the real exchange against a loopback server using only fake
     /// credentials. Consume the request before responding, without logging it.
     async fn exchange_mock_token_response(
@@ -1061,6 +1684,7 @@ mod tests {
             client_secret: Zeroizing::new("test-secret".to_string()),
             scope: String::new(),
             extra_params: Vec::new(),
+            resource: None,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1112,6 +1736,7 @@ mod tests {
             client_secret: Zeroizing::new("test-secret".to_string()),
             scope: String::new(),
             extra_params: Vec::new(),
+            resource: None,
         };
         let registry = SecretRegistry::new();
         // Already expired, so the next use refreshes.
@@ -1183,6 +1808,7 @@ mod tests {
                 "audience".to_string(),
                 "https://api.example.com/".to_string(),
             )],
+            resource: None,
         };
         // Already expired, so the next use refreshes.
         let cache = TokenCache::new_from_parts(
@@ -1220,6 +1846,7 @@ mod tests {
             client_secret: Zeroizing::new("test-secret".to_string()),
             scope: String::new(),
             extra_params: Vec::new(),
+            resource: None,
         };
 
         TokenCache::new_from_parts(config, make_test_tls_connector(), token, ttl)
